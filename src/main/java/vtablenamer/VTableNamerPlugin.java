@@ -8,6 +8,7 @@ import ghidra.app.cmd.function.CreateFunctionCmd;
 import ghidra.app.context.ListingActionContext;
 import ghidra.app.plugin.PluginCategoryNames;
 import ghidra.app.plugin.ProgramPlugin;
+import ghidra.app.services.DataTypeManagerService;
 import ghidra.app.util.NamespaceUtils;
 import ghidra.framework.plugintool.PluginInfo;
 import ghidra.framework.plugintool.PluginTool;
@@ -33,11 +34,23 @@ public class VTableNamerPlugin extends ProgramPlugin {
 
     private DockingAction renameAction;
     private DockingAction renameQuickAction;
+    private DockingAction showHierarchyAction;
     private String lastNamespace = null; // キャッシュ用変数
+    private ClassHierarchyProvider hierarchyProvider;
 
     public VTableNamerPlugin(PluginTool tool) {
         super(tool);
+        hierarchyProvider = new ClassHierarchyProvider(this, "ClassHierarchyBrowser");
+        
+        // Pass the DTM service to the provider's tree model
+        DataTypeManagerService dtmService = tool.getService(DataTypeManagerService.class);
+        hierarchyProvider.setDataTypeManagerService(dtmService);
+        
         setupActions();
+    }
+
+    public Program getProgram() {
+        return currentProgram;
     }
 
     private void setupActions() {
@@ -94,6 +107,16 @@ public class VTableNamerPlugin extends ProgramPlugin {
         };
         renameQuickAction.setPopupMenuData(new MenuData(new String[] { "Rename", "From Struct Field (Quick)" }, null, "Rename"));
         tool.addAction(renameQuickAction);
+
+        // --- 3. クラス継承階層ブラウザの表示アクション ---
+        showHierarchyAction = new DockingAction("Show Class Hierarchy Browser", getName()) {
+            @Override
+            public void actionPerformed(ActionContext context) {
+                hierarchyProvider.setVisible(true);
+            }
+        };
+        showHierarchyAction.setMenuBarData(new MenuData(new String[] { "Window", "Class Hierarchy Browser" }, "VTableNamer"));
+        tool.addAction(showHierarchyAction);
     }
 
     /**
@@ -193,7 +216,26 @@ public class VTableNamerPlugin extends ProgramPlugin {
     }
 
     @Override
+    protected void programActivated(Program program) {
+        super.programActivated(program);
+        if (hierarchyProvider != null) {
+            hierarchyProvider.programActivated(program);
+        }
+    }
+
+    @Override
+    protected void programDeactivated(Program program) {
+        super.programDeactivated(program);
+        if (hierarchyProvider != null) {
+            hierarchyProvider.programDeactivated();
+        }
+    }
+
+    @Override
     protected void dispose() {
+        if (hierarchyProvider != null) {
+            hierarchyProvider.dispose();
+        }
         if (renameAction != null) {
             tool.removeAction(renameAction);
         }
