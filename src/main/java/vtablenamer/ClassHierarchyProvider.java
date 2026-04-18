@@ -49,10 +49,10 @@ public class ClassHierarchyProvider extends ComponentProvider {
     private JTextField filterField;
     private JTree tree;
     private ClassHierarchyTreeModel treeModel;
-    private final VTableNamerPlugin plugin;
+    private final CppToolsPlugin plugin;
     private DataTypeManagerService dtmService;
 
-    public ClassHierarchyProvider(VTableNamerPlugin plugin, String name) {
+    public ClassHierarchyProvider(CppToolsPlugin plugin, String name) {
         super(plugin.getTool(), name, plugin.getName());
         this.plugin = plugin;
         this.treeModel = new ClassHierarchyTreeModel();
@@ -63,8 +63,8 @@ public class ClassHierarchyProvider extends ComponentProvider {
         createActions();
 
         setTitle("Class Hierarchy Browser");
-        setWindowMenuGroup("VTableNamer");
-        setWindowGroup("VTableNamer");
+        setWindowMenuGroup("CppTools");
+        setWindowGroup("CppTools");
     }
 
     public void setDataTypeManagerService(DataTypeManagerService dtmService) {
@@ -228,6 +228,12 @@ public class ClassHierarchyProvider extends ComponentProvider {
             JMenuItem exportItem = new JMenuItem("Copy to Archive...");
             exportItem.addActionListener(ae -> handleExport(selectedNode));
             menu.add(exportItem);
+
+            menu.addSeparator();
+
+            JMenuItem editTypeItem = new JMenuItem("Edit Data Type (Create if missing)");
+            editTypeItem.addActionListener(ae -> plugin.handleEditDataType(selectedNode.getNamespace()));
+            menu.add(editTypeItem);
         }
 
         menu.show(tree, x, y);
@@ -306,7 +312,7 @@ public class ClassHierarchyProvider extends ComponentProvider {
         updateFilter();
     }
 
-    private void refreshWithState() {
+    public void refreshWithState() {
         // Save current selection's name
         String selectedName = null;
         TreePath oldPath = tree.getSelectionPath();

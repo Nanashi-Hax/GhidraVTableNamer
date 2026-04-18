@@ -14,38 +14,49 @@ import ghidra.framework.plugintool.PluginInfo;
 import ghidra.framework.plugintool.PluginTool;
 import ghidra.framework.plugintool.util.PluginStatus;
 import ghidra.program.model.address.Address;
+import ghidra.program.model.data.CategoryPath;
+import ghidra.program.model.data.DataType;
+import ghidra.program.model.data.DataTypeManager;
+import ghidra.program.model.data.Structure;
+import ghidra.program.model.data.StructureDataType;
 import ghidra.program.model.listing.Data;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.FunctionManager;
 import ghidra.program.model.listing.Program;
 import ghidra.program.model.symbol.Namespace;
 import ghidra.program.model.symbol.SourceType;
+import ghidra.program.model.symbol.Symbol;
+import ghidra.program.model.symbol.SymbolTable;
+import ghidra.app.context.ListingActionContext;
+import ghidra.app.plugin.core.decompile.DecompilerActionContext;
 import ghidra.util.Msg;
 import ghidra.util.exception.InvalidInputException;
 
 @PluginInfo(
     status = PluginStatus.UNSTABLE,
-    packageName = "VTableNamer",
+    packageName = "CppTools",
     category = PluginCategoryNames.ANALYSIS,
-    shortDescription = "Transfer VTable field names to functions",
-    description = "Right-click on a vtable pointer to rename the target function using the struct field name."
+    shortDescription = "Useful feature plugins for C++",
+    description = "It provides a tree for managing class inheritance relationships and features that allow you to easily modify information about classes and functions."
 )
-public class VTableNamerPlugin extends ProgramPlugin {
+public class CppToolsPlugin extends ProgramPlugin {
 
     private DockingAction renameAction;
     private DockingAction renameQuickAction;
     private DockingAction showHierarchyAction;
     private String lastNamespace = null; // キャッシュ用変数
+    private String lastBaseClass = null; // 論理継承用のキャッシュ
+    private String lastCallingConvention = null; // 呼び出し規約用のキャッシュ
     private ClassHierarchyProvider hierarchyProvider;
 
-    public VTableNamerPlugin(PluginTool tool) {
+    public CppToolsPlugin(PluginTool tool) {
         super(tool);
         hierarchyProvider = new ClassHierarchyProvider(this, "ClassHierarchyBrowser");
-        
+
         // Pass the DTM service to the provider's tree model
         DataTypeManagerService dtmService = tool.getService(DataTypeManagerService.class);
         hierarchyProvider.setDataTypeManagerService(dtmService);
-        
+
         setupActions();
     }
 
@@ -67,21 +78,21 @@ public class VTableNamerPlugin extends ProgramPlugin {
                 String initialValue = (lastNamespace != null) ? lastNamespace : "";
                 InputDialog dialog = new InputDialog("Input Namespace", "名前空間 (Class等) を入力してください:", initialValue);
                 tool.showDialog(dialog);
-                
+
                 if (dialog.isCanceled()) {
                     return;
                 }
-                
+
                 String namespaceString = dialog.getValue();
                 if (namespaceString == null || namespaceString.trim().isEmpty()) {
-                    Msg.showWarn(getClass(), context.getComponentProvider().getComponent(), 
-                        "VTableNamer", "名前空間が空です。処理をキャンセルしました。");
+                    Msg.showWarn(getClass(), context.getComponentProvider().getComponent(),
+                            "CppTools", "名前空間が空です。処理をキャンセルしました。");
                     return;
                 }
 
                 // 成功したらキャッシュを更新
                 lastNamespace = namespaceString;
-                
+
                 applyRename(context, namespaceString);
             }
         };
@@ -105,7 +116,8 @@ public class VTableNamerPlugin extends ProgramPlugin {
                 applyRename(context, lastNamespace);
             }
         };
-        renameQuickAction.setPopupMenuData(new MenuData(new String[] { "Rename", "From Struct Field (Quick)" }, null, "Rename"));
+        renameQuickAction
+                .setPopupMenuData(new MenuData(new String[] { "Rename", "From Struct Field (Quick)" }, null, "Rename"));
         tool.addAction(renameQuickAction);
 
         // --- 3. クラス継承階層ブラウザの表示アクション ---
@@ -115,8 +127,30 @@ public class VTableNamerPlugin extends ProgramPlugin {
                 hierarchyProvider.setVisible(true);
             }
         };
-        showHierarchyAction.setMenuBarData(new MenuData(new String[] { "Window", "Class Hierarchy Browser" }, "VTableNamer"));
+        showHierarchyAction.setPopupMenuData(new MenuData(new String[] { "Class Hierarchy Browser" }, "CppTools"));
         tool.addAction(showHierarchyAction);
+
+        // --- 4. Namespace to Class conversion (Context Menu) ---
+        NamespaceToClassAction nsToClassAction = new NamespaceToClassAction(this);
+        tool.addAction(nsToClassAction);
+
+        // --- 5. Logical Heritage (Context Menu) ---
+        SetBaseClassAction setBaseClassAction = new SetBaseClassAction(this);
+        tool.addAction(setBaseClassAction);
+
+        QuickSetBaseClassAction quickSetBaseClassAction = new QuickSetBaseClassAction(this);
+        tool.addAction(quickSetBaseClassAction);
+
+        // --- 6. Data Type Editing (Context Menu) ---
+        EditDataTypeAction editDataTypeAction = new EditDataTypeAction(this);
+        tool.addAction(editDataTypeAction);
+
+        // --- 7. Calling Convention (Context Menu) ---
+        SetCallingConventionAction setCCAction = new SetCallingConventionAction(this);
+        tool.addAction(setCCAction);
+
+        QuickSetCallingConventionAction quickSetCCAction = new QuickSetCallingConventionAction(this);
+        tool.addAction(quickSetCCAction);
     }
 
     /**
@@ -146,12 +180,12 @@ public class VTableNamerPlugin extends ProgramPlugin {
         ListingActionContext listContext = (ListingActionContext) context;
         Program program = listContext.getProgram();
         Address address = listContext.getLocation().getAddress();
-        
+
         Data data = program.getListing().getDataContaining(address);
         if (data == null) {
             return false;
         }
-        
+
         Data component = getLeafComponent(data, address);
         return component.getFieldName() != null && (component.getValue() instanceof Address);
     }
@@ -163,22 +197,22 @@ public class VTableNamerPlugin extends ProgramPlugin {
         ListingActionContext listContext = (ListingActionContext) context;
         Program program = listContext.getProgram();
         Address address = listContext.getLocation().getAddress();
-        
+
         Data data = program.getListing().getDataContaining(address);
         if (data == null) {
             return;
         }
         Data component = getLeafComponent(data, address);
-        
+
         String fieldName = component.getFieldName();
         Object value = component.getValue();
-        
+
         if (!(value instanceof Address)) {
-            Msg.showWarn(getClass(), context.getComponentProvider().getComponent(), 
-                "VTableNamer", "選択されたフィールドはポインタではありません。");
+            Msg.showWarn(getClass(), context.getComponentProvider().getComponent(),
+                    "CppTools", "選択されたフィールドはポインタではありません。");
             return;
         }
-        
+
         Address targetAddress = (Address) value;
         FunctionManager funcManager = program.getFunctionManager();
         Function func = funcManager.getFunctionAt(targetAddress);
@@ -193,23 +227,23 @@ public class VTableNamerPlugin extends ProgramPlugin {
                 }
                 if (func == null) {
                     Msg.showWarn(getClass(), context.getComponentProvider().getComponent(),
-                        "VTableNamer", "アドレス " + targetAddress + " に関数を作成できませんでした。");
+                            "CppTools", "アドレス " + targetAddress + " に関数を作成できませんでした。");
                     return;
                 }
             }
 
             Namespace ns = NamespaceUtils.createNamespaceHierarchy(
-                namespaceString, null, program, SourceType.USER_DEFINED);
-            
+                    namespaceString, null, program, SourceType.USER_DEFINED);
+
             func.setParentNamespace(ns);
             func.setName(fieldName, SourceType.USER_DEFINED);
-            
+
         } catch (InvalidInputException e) {
-            Msg.showError(this, context.getComponentProvider().getComponent(), 
-                "VTableNamer Error", "無効な名前空間または名前です。", e);
+            Msg.showError(this, context.getComponentProvider().getComponent(),
+                    "CppTools Error", "無効な名前空間または名前です。", e);
         } catch (Exception e) {
-            Msg.showError(this, context.getComponentProvider().getComponent(), 
-                "VTableNamer Error", "名前の変更中にエラーが発生しました。", e);
+            Msg.showError(this, context.getComponentProvider().getComponent(),
+                    "CppTools Error", "名前の変更中にエラーが発生しました。", e);
         } finally {
             program.endTransaction(transactionID, true);
         }
@@ -243,5 +277,105 @@ public class VTableNamerPlugin extends ProgramPlugin {
             tool.removeAction(renameQuickAction);
         }
         super.dispose();
+    }
+
+    public void setLastBaseClass(String name) {
+        this.lastBaseClass = name;
+    }
+
+    public String getLastBaseClass() {
+        return lastBaseClass;
+    }
+
+    public void setLastCallingConvention(String name) {
+        this.lastCallingConvention = name;
+    }
+
+    public String getLastCallingConvention() {
+        return lastCallingConvention;
+    }
+
+    public void refreshHierarchy() {
+        if (hierarchyProvider != null) {
+            hierarchyProvider.refreshWithState();
+        }
+    }
+
+    /**
+     * Finds or creates a Structure DataType for the given Namespace and opens the
+     * editor.
+     */
+    public void handleEditDataType(Namespace ns) {
+        if (ns == null || currentProgram == null)
+            return;
+
+        DataTypeManager dtm = currentProgram.getDataTypeManager();
+        DataTypeManagerService dtmService = tool.getService(DataTypeManagerService.class);
+        if (dtmService == null)
+            return;
+
+        // 1. Convert Namespace hierarchy to CategoryPath
+        // A::B::C -> CategoryPath "/A/B", Name "C"
+        String fullPath = ns.getName(true);
+        String[] parts = fullPath.split("::");
+
+        StringBuilder categoryBuilder = new StringBuilder();
+        for (int i = 0; i < parts.length - 1; i++) {
+            categoryBuilder.append("/").append(parts[i]);
+        }
+
+        String categoryStr = categoryBuilder.toString();
+        if (categoryStr.isEmpty())
+            categoryStr = "/";
+
+        CategoryPath categoryPath = new CategoryPath(categoryStr);
+        String typeName = parts[parts.length - 1];
+
+        // 2. Find or Create Structure
+        DataType existing = dtm.getDataType(categoryPath, typeName);
+        if (existing != null && !(existing instanceof Structure)) {
+            Msg.showError(this, null, "Type Conflict",
+                    "カテゴリ '" + categoryStr + "' に同名の型が存在しますが、構造体（Structure）ではありません。");
+            return;
+        }
+
+        Structure struct = (Structure) existing;
+        if (struct == null) {
+            int transactionID = dtm.startTransaction("Create Class Structure");
+            try {
+                struct = new StructureDataType(categoryPath, typeName, 0);
+                struct = (Structure) dtm.addDataType(struct, null);
+            } finally {
+                dtm.endTransaction(transactionID, true);
+            }
+        }
+
+        // 3. Open Editor
+        dtmService.edit(struct);
+    }
+
+    /**
+     * Helper to get a target Namespace from either Listing or Decompiler context.
+     */
+    public static Namespace getNamespaceFromContext(ActionContext context) {
+        if (context instanceof ListingActionContext) {
+            ListingActionContext lac = (ListingActionContext) context;
+            Program program = lac.getProgram();
+            Function f = program.getFunctionManager().getFunctionAt(lac.getAddress());
+            if (f != null) {
+                return f.getParentNamespace();
+            }
+            Symbol s = program.getSymbolTable().getPrimarySymbol(lac.getAddress());
+            if (s != null) {
+                return s.getParentNamespace();
+            }
+        } else if (context instanceof DecompilerActionContext) {
+            DecompilerActionContext dac = (DecompilerActionContext) context;
+            Function f = dac.getFunction();
+            if (f != null) {
+                return f.getParentNamespace();
+            }
+        }
+        return null;
     }
 }
